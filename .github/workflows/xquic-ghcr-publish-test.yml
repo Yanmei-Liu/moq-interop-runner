@@ -1,0 +1,159 @@
+name: Publish XQUIC and rerun interop
+
+on:
+  push:
+    branches: [fix/xquic-ghcr-run]
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.repository == 'Yanmei-Liu/moq-interop-runner'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check XQUIC publication configuration
+        run: |
+          python3 builds/xquic/test_build.py
+          python3 builds/xquic/test_publications.py
+          python3 validate-image-publications.py
+      - name: Build both roles from the same source commit
+        run: ./builds/xquic/build.sh --ref 08fabb189daa6af64f917af142d4fc985103d9f3
+      - name: Log in to maintainer GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish both images
+        run: |
+          set -euo pipefail
+          source_sha=$(jq -r '.source.commit' builds/xquic/.last-build.json)
+          test "$source_sha" = 08fabb189daa6af64f917af142d4fc985103d9f3
+          for role in client relay; do
+            image="ghcr.io/yanmei-liu/moq-interop-runner-xquic-$role"
+            docker tag "$image:latest" "$image:$source_sha"
+            docker push "$image:$source_sha"
+            docker push "$image:latest"
+            echo "- Published \`$image:latest\` from \`$source_sha\`" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xquic-build-provenance
+          path: builds/xquic/.last-build.json
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  plan:
+    needs: publish
+    runs-on: ubuntu-latest
+    outputs:
+      relays: ${{ steps.relays.outputs.relays }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: relays
+        run: |
+          echo "relays=$(jq -c '[.implementations | to_entries[] | select(.value.roles.relay) | .key]' implementations.json)" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: [publish, plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        relay: ${{ fromJSON(needs.plan.outputs.relays) }}
+    env:
+      RELAY: ${{ matrix.relay }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Pull registered images
+        run: |
+          set -euo pipefail
+          jq -r --arg relay "$RELAY" '
+            [.implementations[].roles.client.docker.image?,
+             .implementations[$relay].roles.relay.docker.image?]
+            | .[] | select(. != null)' implementations.json \
+            | grep '^ghcr.io/' | sort -u \
+            | while read -r image; do
+                docker pull "$image" || echo "::warning::Unavailable peer image: $image"
+              done
+          docker image inspect ghcr.io/yanmei-liu/moq-interop-runner-xquic-client:latest >/dev/null
+          if [ "$RELAY" = xquic-relay ]; then
+            docker image inspect ghcr.io/yanmei-liu/moq-interop-runner-xquic-relay:latest >/dev/null
+          fi
+      - name: Build this relay adapter when configured
+        run: |
+          jq -r --arg relay "$RELAY" '
+            .implementations[$relay].roles.relay.docker
+            | select(.build.dockerfile? // "" | startswith("adapters/"))
+            | "\(.image)|\(.build.dockerfile)|\(.build.context)"' implementations.json \
+            | while IFS='|' read -r image dockerfile context; do
+                docker build -t "$image" -f "$dockerfile" "$context" \
+                  || echo "::warning::Unavailable relay adapter: $image"
+              done
+      - name: Generate TLS certificates
+        run: ./generate-certs.sh ./certs
+      - name: Run registered XQUIC pairs
+        continue-on-error: true
+        run: |
+          if [ "$RELAY" = xquic-relay ]; then
+            ./run-interop-tests.sh --relay "$RELAY"
+          else
+            ./run-interop-tests.sh --relay "$RELAY" --client xquic-client
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xquic-shard-${{ matrix.relay }}
+          path: |
+            results
+            mlog
+          if-no-files-found: warn
+
+  report:
+    needs: [publish, plan, test]
+    if: always() && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: xquic-shard-*
+          path: shards
+      - name: Merge results and generate standard report
+        run: |
+          set -euo pipefail
+          mapfile -t dirs < <(find shards -name summary.json -printf '%h\n' | sort)
+          test "${#dirs[@]}" -gt 0
+          ./merge-results.sh results/xquic-ghcr-rerun "${dirs[@]}"
+          ./generate-report.sh results/xquic-ghcr-rerun
+          {
+            echo '| Runs | Pass | Fail | Timeout | Skip |'
+            echo '|---|---|---|---|---|'
+            jq -r '(.runs) as $r | "| \($r | length) | \([$r[] | select(.status == "pass")] | length) | \([$r[] | select(.status == "fail")] | length) | \([$r[] | select(.status == "timeout")] | length) | \([$r[] | select(.status == "skip")] | length) |"' results/xquic-ghcr-rerun/summary.json
+          } >> "$GITHUB_STEP_SUMMARY"
+          jq -e '[.runs[] | select(.status == "skip") | .skip_reason | select(contains("ghcr.io/yanmei-liu/moq-interop-runner-xquic-"))] | length == 0' results/xquic-ghcr-rerun/summary.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: xquic-ghcr-interop-results
+          path: |
+            results/xquic-ghcr-rerun
+            shards
+          if-no-files-found: error
